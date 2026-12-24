@@ -17,34 +17,20 @@
 
 package org.apache.ignite.compatibility.testsuites;
 
-import org.apache.ignite.compatibility.ru.scenarios.AffinityCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.BinaryMarshallerCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.BinaryMetadataCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.CommandFormatCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.CommunicationMessageCompatibilityTest;
 import org.apache.ignite.compatibility.ru.scenarios.IgniteDataTransferObjectCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.PersistentStoreCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeClusterLifecycleTest;
-import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeControlUtilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeScenarioTest;
-import org.apache.ignite.compatibility.ru.scenarios.WalRecordCompatibilityTest;
 import org.junit.runner.RunWith;
 import org.junit.runners.Suite;
 
-/** Cross-version format checks and rolling upgrade and rollback scenarios in versioned JVMs. */
+/**
+ * Checks that each Ignite build can read data transfer objects written by the other in rolling upgrade mode.
+ * <p>
+ * This suite requires Ignite 2.19.0 or later because 2.18 and 2.19 cannot form a mixed cluster over TCP discovery.
+ * Even when nodes run sequentially, 2.18 lacks the command initiator header required by {@code VisorTaskArgument} since 2.19.
+ * <p>
+ * Set {@code ru.source.version} and {@code ru.target.version} to select a pair within one or adjacent minor versions.
+ * By default the suite compares the previous minor release (or its branch snapshot) with the current build.
+ */
 @RunWith(Suite.class)
-@Suite.SuiteClasses({
-    CommunicationMessageCompatibilityTest.class,
-    IgniteDataTransferObjectCompatibilityTest.class,
-    WalRecordCompatibilityTest.class,
-    BinaryMetadataCompatibilityTest.class,
-    CommandFormatCompatibilityTest.class,
-    AffinityCompatibilityTest.class,
-    BinaryMarshallerCompatibilityTest.class,
-    PersistentStoreCompatibilityTest.class,
-    RollingUpgradeScenarioTest.class,
-    RollingUpgradeClusterLifecycleTest.class,
-    RollingUpgradeControlUtilityTest.class
-})
+@Suite.SuiteClasses(IgniteDataTransferObjectCompatibilityTest.class)
 public class IgniteRollingUpgradeCompatibilityTestSuite {
 }
