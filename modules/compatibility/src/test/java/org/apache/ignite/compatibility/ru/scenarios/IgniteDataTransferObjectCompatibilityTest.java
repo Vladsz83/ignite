@@ -75,13 +75,16 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
 
     /**
      * Checks that the older build can read DTOs written by the newer build, including a forwarded command.
-     * The newer build may forward an older initiator's command but may not initiate one on an older receiver.
+     * The older build starts twice: first to issue the command, then to read the newer build's output.
+     * {@link VisorTaskArgument#readExternal} checks the original initiator, so the older receiver must accept
+     * the forwarded command but reject the same command issued directly by the newer build.
      */
     @Test
     public void testTargetToSource() throws Exception {
         runIsolated(false, (node, dir) -> {
             IgniteCoreFeatureSet features = IgniteCoreFeatureSet.local();
 
+            // Deriving the expected schema from the decoded command would hide a corrupted initiator header.
             Files.write(dir.resolve("initiator"), Marshallers.jdk().marshal(features));
             Files.write(dir.resolve("original"), Marshallers.jdk().marshal(writeSample(VisorTaskArgument.class, features, 0, null)));
         });
@@ -92,6 +95,7 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
 
             writeSamples(dir, features, original);
 
+            // Call writeExternal directly so the rejection check can inspect the unread payload.
             try (ObjectOutputStream out = new ObjectOutputStream(Files.newOutputStream(dir.resolve("target-command")))) {
                 out.writeObject(IgniteCoreFeatureSet.local());
                 command().writeExternal(out);
@@ -125,7 +129,10 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
         return types;
     }
 
-    /** Installs the original initiator's features. Ignite 2.19 has no operation context for DTOs. */
+    /**
+     * Supplies the features that the management envelope normally sets for nested DTOs. Enabling RU alone
+     * does not select a schema for a DTO serialized on its own. Ignite 2.19 has no such context attribute.
+     */
     private static @Nullable Scope initiatorScope(IgniteCoreFeatureSet features) {
         return VER.minor() == 19 ? null : OperationContext.set(OP_FEATURES_ATTR, new IgniteNodeFeatureSet(features));
     }
@@ -152,6 +159,7 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
                 Map<String, T2<byte[], String>> data = new LinkedHashMap<>();
 
                 for (Class<? extends IgniteDataTransferObject> type : types) {
+                    // The envelopes have fixed samples: one command and two mutually exclusive outcomes (result or error).
                     if ((type == VisorTaskArgument.class && variant > 0) || (type == VisorTaskResult.class && variant > 1))
                         continue;
 
@@ -192,6 +200,7 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
             PropertyOperationResult res = variant == 0 ? new PropertyOperationResult("result") : null;
             IOException err = variant == 0 ? null : new IOException("error");
 
+            // Use reflection for the 2.19 constructor because later builds require a third argument: the initiator's features.
             arg = VER.minor() == 19
                 ? VisorTaskResult.class.getConstructor(Object.class, Exception.class).newInstance(res, err)
                 : new VisorTaskResult<>(res, err, OperationContext.get(OP_FEATURES_ATTR));
@@ -292,7 +301,8 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
             assertNull(arg.getArgument());
             assertFalse(arg.isDebug());
 
-            // Compare the logical stream remainder, independent of ObjectInputStream's read-ahead.
+            // A bad magic number also causes IOException. Parse the header independently and verify that
+            // readExternal stopped exactly before the body, accounting for ObjectInputStream's read-ahead.
             ref.readObject();
             assertEquals((int)GridTestUtils.getFieldValue(VisorTaskArgument.class, "MAGIC"), ref.readInt());
 
@@ -308,7 +318,7 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
         }
     }
 
-    /** Exercises the reference snapshot with feature sets before and after a schema change. */
+    /** Checks the JSON field selection even when none of the product DTOs in the selected builds has a feature gate. */
     @BeforeClass
     public static void checkSchemaProjection() throws Exception {
         IgniteCoreFeatureSet loc = IgniteCoreFeatureSet.local();

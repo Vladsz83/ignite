@@ -219,12 +219,12 @@ abstract class AbstractVersionCompatibilityTest extends IgniteCompatibilityAbstr
         void run(IgniteEx node, Path dir) throws Exception;
     }
 
-    /** Carries only the serialized action through the compatibility framework's XML closure transport. */
+    /** Wraps the action in a byte array so the runner's XML transport never has to reconstruct a lambda or method reference. */
     private static final class NodeCheck implements IgniteInClosure<Ignite> {
         /** Shared directory for the samples and any failure reported to the parent. */
         private final String dir;
 
-        /** Java serialization preserves captured method references across JVMs. */
+        /** Action deserialized with the child JVM's Ignite classes. */
         private final byte[] action;
 
         /** Serializes the action without capturing the JUnit test instance. */
@@ -285,6 +285,8 @@ abstract class AbstractVersionCompatibilityTest extends IgniteCompatibilityAbstr
             cfg.setClientConnectorConfiguration(null);
             cfg.setDataStorageConfiguration(new DataStorageConfiguration().setDefaultDataRegionConfiguration(
                 new DataRegionConfiguration().setInitialSize(64L << 20).setMaxSize(128L << 20)));
+
+            // The default compatibility provider bypasses version checks. Opt into the real RU processor at startup.
             cfg.setPluginProviders(new TestCompatibilityPluginProvider(true));
         }
     }

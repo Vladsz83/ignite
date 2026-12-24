@@ -79,7 +79,10 @@ final class DtoSamples {
     /** Seven bits distinguish up to 127 field positions; the last pass clears their boolean flags. */
     static final int VARIANTS = 8;
 
-    /** Only these nested metrics belong to the hand-written IDTO protocol. */
+    /**
+     * {@code CacheMetricsSnapshotSerializer} writes only a subset of its backing {@link CacheMetricsMessage}.
+     * Keep this list in sync with that serializer: the message's own {@code @Order} fields describe a different protocol.
+     */
     private static final String[] METRICS = ("cacheGets cachePuts cacheHits cacheMisses cacheTxCommits cacheTxRollbacks cacheEvictions "
         + "cacheRemovals averagePutTime averageGetTime averageRemoveTime averageTxCommitTime averageTxRollbackTime offHeapGets "
         + "offHeapPuts offHeapRemovals offHeapEvictions offHeapHits offHeapMisses offHeapEntriesCount heapEntriesCount "
@@ -135,7 +138,10 @@ final class DtoSamples {
         return JSON.writeValueAsString(vals);
     }
 
-    /** Reads CLASS-retained @Order and selects fields using the initiator's features, not the serializer under test. */
+    /**
+     * Reads {@link Order} from bytecode because Java reflection cannot see CLASS-retained annotations.
+     * Evaluates the gates independently so a bug in the serializer's field selection cannot change the expected JSON.
+     */
     private List<Field> payloadFields(Class<?> cls) throws Exception {
         List<Field> flds = new ArrayList<>();
         boolean ordered = false;
@@ -161,7 +167,8 @@ final class DtoSamples {
             flds.add(cls.getDeclaredField(field.getName()));
         }
 
-        // An empty projection is different from a hand-written serializer without @Order.
+        // DTOs with hand-written serializers, such as DistributedMetaStorageHistoryItem, may have no @Order at all.
+        // An annotated class can legitimately have no fields left after applying the initiator's feature gates.
         if (!ordered && Externalizable.class.isAssignableFrom(cls)) {
             for (Field fld : cls.getDeclaredFields()) {
                 if (!Modifier.isStatic(fld.getModifiers()) && !Modifier.isTransient(fld.getModifiers()) && !fld.isSynthetic())
@@ -172,7 +179,7 @@ final class DtoSamples {
         return flds;
     }
 
-    /** Carries the enclosing field's position through nested DTOs and their containers. */
+    /** Uses the enclosing field's position to distinguish sibling DTOs of the same type, e.g. JDBC key and value fields. */
     private Map<String, Object> fields(Object obj, boolean populate, int parent) throws Exception {
         Map<String, Object> vals = new TreeMap<>();
         Map<String, Class<?>> owners = new LinkedHashMap<>();
@@ -220,6 +227,7 @@ final class DtoSamples {
                 meta.cacheGroupIds().stream().filter(meta::isGroupWithCompression).toList(), meta.onlyPrimary(), meta.dump());
         }
         if (val instanceof PartitionHashRecord rec) {
+            // Java serialization carries the ID and counter themselves. Their @Order byte arrays are transient.
             return List.of(value(rec.partitionKey()), rec.isPrimary(), rec.consistentId(), rec.partitionHash(),
                 rec.partitionVersionsHash(), rec.updateCounter(), rec.size(), rec.partitionState(), rec.compactFooterKeys(),
                 rec.noCompactFooterKeys(), rec.binaryKeys(), rec.regularKeys(), rec.hasExpiringEntries());
@@ -408,6 +416,7 @@ final class DtoSamples {
             Object obj = U.newInstance(cls);
 
             if (path.add(cls)) {
+                // Remove the variant offset so each nested flag keeps the same bit pattern across passes.
                 nested.put(obj, fields(obj, true, n - variant));
                 path.remove(cls);
             }
@@ -427,7 +436,10 @@ final class DtoSamples {
         return sample(cls, n);
     }
 
-    /** Each position has a unique bit pattern and takes both values (the last sample is all false). */
+    /**
+     * Encodes the field position one bit per variant so swapping two flags changes at least one sample.
+     * The extra all-false variant also detects a reader that always sets a flag to true.
+     */
     private static boolean flagValue(int position, int variant, int parent) {
         int max = (1 << (VARIANTS - 1)) - 1;
 
