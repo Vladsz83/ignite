@@ -39,8 +39,9 @@ import org.apache.ignite.binary.BinaryWriter;
 import org.apache.ignite.binary.Binarylizable;
 import org.apache.ignite.client.ClientCache;
 import org.apache.ignite.client.IgniteClient;
+import org.apache.ignite.configuration.BinaryConfiguration;
 import org.apache.ignite.configuration.ClientConfiguration;
-import org.apache.ignite.configuration.ClientConnectorConfiguration;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.binary.BinaryObjectImpl;
 import org.junit.Assert;
 import org.junit.Test;
@@ -49,26 +50,31 @@ import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameter;
 import org.junit.runners.Parameterized.Parameters;
 
-import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.Storage.PDS;
+import static org.apache.ignite.internal.binary.BinaryImplUtils.FLAG_COMPACT_FOOTER;
 
-/** Read binary values and their schemas from a store created by the other build. */
+/** Checks binary values and their schemas with a thin client of the other build. */
 @RunWith(Parameterized.class)
-public class BinaryMarshallerCompatibilityTest extends AbstractRollingUpgradeTest {
+public class BinaryMarshallerCompatibilityTest extends AbstractVersionCompatibilityTest {
     /** Optional coverage agent for the child JVMs where binary serialization actually runs. */
     @Override protected Collection<String> getJvmParams() {
         String agent = System.getProperty("ru.binary.coverage.agent");
 
-        return agent == null ? super.getJvmParams() : List.of("-javaagent:" + agent);
+        List<String> params = new ArrayList<>(super.getJvmParams());
+
+        if (agent != null)
+            params.add("-javaagent:" + agent);
+
+        return params;
     }
 
     /** Binary footer format on both sides. */
-    @Parameter(1)
+    @Parameter
     public boolean compact;
 
-    /** @return Both formats on a persistent store. */
-    @Parameters(name = "compactFooter={1}")
+    /** Returns both footer formats. */
+    @Parameters(name = "compactFooter={0}")
     public static Object[][] parameters() {
-        return new Object[][] {{PDS, true}, {PDS, false}};
+        return new Object[][] {{true}, {false}};
     }
 
     /** Read old binary data on the new version. */
@@ -77,31 +83,33 @@ public class BinaryMarshallerCompatibilityTest extends AbstractRollingUpgradeTes
         checkBinary(false);
     }
 
-    /** Read new binary data after reverting the version. */
+    /** Checks new binary data with the older client. */
     @Test
     public void testTargetToSource() throws Exception {
         checkBinary(true);
     }
 
-    /** Populate the store once; the reader must recover the cache without recreating it. */
+    /** Uses a fresh client so compact schemas must be fetched from the writer. */
     private void checkBinary(boolean reverse) throws Exception {
-        RollingUpgradeConfig cfg = new RollingUpgradeConfig(storage, compact);
+        compactFooter = compact;
 
-        runIsolated(cfg, reverse, false, BinaryMarshallerCompatibilityTest::write);
-        runIsolated(cfg, !reverse, false, BinaryMarshallerCompatibilityTest::read);
+        boolean footer = compact;
+
+        startServer(reverse, (node, dir) -> write(node));
+        runStandalone(!reverse, (dir, newer) -> read(footer));
     }
 
     /** Write evolving builder schemas, nested values and a user class with named and raw fields. */
-    private static boolean write(RollingUpgradeNode ctx) throws Exception {
-        IgniteCache<Integer, Object> cache = ctx.node().createCache("binary-compatibility");
-        BinaryObject obj = ctx.node().binary().builder("RuBuilderValue").setField("id", 1).setField("old", "v1").build();
+    private static void write(IgniteEx node) {
+        IgniteCache<Integer, Object> cache = node.createCache("binary-compatibility");
+        BinaryObject obj = node.binary().builder("RuBuilderValue").setField("id", 1).setField("old", "v1").build();
 
         cache.put(1, obj);
         cache.put(2, obj.toBuilder().removeField("old").setField("id", 2).setField("new", "v2").build());
         cache.put(3, new Values());
 
-        BinaryObjectBuilder nested = ctx.node().binary().builder("RuNested").setField("amount", new BigDecimal("17.50"));
-        BinaryObjectBuilder builder = ctx.node().binary().builder(obj).setField("child", nested).setField("missing", null, String.class);
+        BinaryObjectBuilder nested = node.binary().builder("RuNested").setField("amount", new BigDecimal("17.50"));
+        BinaryObjectBuilder builder = node.binary().builder(obj).setField("child", nested).setField("missing", null, String.class);
 
         assertEquals(Integer.valueOf(1), builder.getField("id"));
 
@@ -109,27 +117,21 @@ public class BinaryMarshallerCompatibilityTest extends AbstractRollingUpgradeTes
         for (int size : List.of(16, 512, 70_000))
             cache.put(size, builder.setField("padding", "x".repeat(size)).setField("last", size).build());
 
-        ctx.checkpoint();
+        IgniteCache<Integer, BinaryObject> binary = cache.withKeepBinary();
 
-        return true;
+        checkValues(binary::get, node.configuration().getBinaryConfiguration().isCompactFooter());
     }
 
     /** Read all schemas and ensure the requested footer was actually written. */
-    private static boolean read(RollingUpgradeNode ctx) {
-        IgniteCache<Integer, BinaryObject> cache = ctx.node().cache("binary-compatibility").withKeepBinary();
-        boolean compact = ctx.node().configuration().getBinaryConfiguration().isCompactFooter();
-
-        checkValues(cache::get, compact);
-
-        ClientConfiguration cfg = new ClientConfiguration().setAddresses("127.0.0.1:" + (ClientConnectorConfiguration.DFLT_PORT + 1));
+    private static void read(boolean compact) {
+        ClientConfiguration cfg = new ClientConfiguration().setAddresses(address(1))
+            .setBinaryConfiguration(new BinaryConfiguration().setCompactFooter(compact));
 
         try (IgniteClient thin = Ignition.startClient(cfg)) {
-            ClientCache<Integer, BinaryObject> remote = thin.cache(cache.getName()).withKeepBinary();
+            ClientCache<Integer, BinaryObject> remote = thin.cache("binary-compatibility").withKeepBinary();
 
             checkValues(remote::get, compact);
         }
-
-        return true;
     }
 
     /** Verify the same source values through the server and the thin client. */
@@ -139,7 +141,7 @@ public class BinaryMarshallerCompatibilityTest extends AbstractRollingUpgradeTes
         BinaryObject values = get.apply(3);
 
         for (BinaryObject obj : List.of(first, second, values))
-            assertEquals(compact, ((BinaryObjectImpl)obj).isCompactFooter());
+            assertEquals(compact, ((BinaryObjectImpl)obj).isFlagSet(FLAG_COMPACT_FOOTER));
 
         assertEquals(Integer.valueOf(1), first.field("id"));
         assertEquals("v1", first.field("old"));
@@ -157,7 +159,7 @@ public class BinaryMarshallerCompatibilityTest extends AbstractRollingUpgradeTes
             assertEquals(new BigDecimal("17.50"), obj.<BinaryObject>field("child").field("amount"));
             assertEquals("x".repeat(size), obj.field("padding"));
             assertEquals(Integer.valueOf(size), obj.type().field("last").value(obj));
-            assertEquals(compact, ((BinaryObjectImpl)obj).isCompactFooter());
+            assertEquals(compact, ((BinaryObjectImpl)obj).isFlagSet(FLAG_COMPACT_FOOTER));
         }
     }
 

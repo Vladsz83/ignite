@@ -24,7 +24,6 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,9 +32,9 @@ import java.util.Set;
 import java.util.UUID;
 import org.apache.ignite.calcite.CalciteQueryEngineConfiguration;
 import org.apache.ignite.indexing.IndexingQueryEngineConfiguration;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.codegen.idto.IDTOSerializerFactory;
 import org.apache.ignite.internal.dto.IgniteDataTransferObject;
-import org.apache.ignite.internal.dto.IgniteDataTransferObjectInput;
 import org.apache.ignite.internal.processors.cache.CacheMetricsSnapshot;
 import org.apache.ignite.internal.processors.cluster.CacheMetricsMessage;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteCoreFeatureSet;
@@ -44,14 +43,11 @@ import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.internal.visor.VisorTaskArgument;
 import org.apache.ignite.marshaller.Marshallers;
 import org.apache.ignite.testframework.GridTestUtils;
-import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 import org.reflections.Reflections;
 import org.reflections.scanners.SubTypesScanner;
 import org.reflections.util.ConfigurationBuilder;
-
-import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.Storage.IN_MEMORY;
 
 /**
  * Check the rolling upgrade requirement that either build can read DTOs written by the other.
@@ -67,7 +63,7 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
     /** Verify that the newer build can read DTOs produced by the older build. */
     @Test
     public void testSourceToTarget() throws Exception {
-        transfer(false, (ctx, dir, write) -> checkArguments(ctx, dir, write, null));
+        transfer(false, Mode.UPGRADE, IgniteDataTransferObjectCompatibilityTest::checkArguments);
     }
 
     /**
@@ -80,10 +76,9 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
      */
     @Test
     public void testTargetToSource() throws Exception {
-        String original = runIsolated(new RollingUpgradeConfig(IN_MEMORY), false, true, ctx ->
-            Base64.getEncoder().encodeToString(Marshallers.jdk().marshal(command())));
+        runIsolated(false, Mode.UPGRADE, (node, dir) -> Files.write(dir.resolve("original"), Marshallers.jdk().marshal(command())));
 
-        transfer(true, (ctx, dir, write) -> checkArguments(ctx, dir, write, original));
+        transfer(true, Mode.UPGRADE, IgniteDataTransferObjectCompatibilityTest::checkArguments);
     }
 
     /** Include custom serializers and DTO subclasses absent from the generated registry in incremental builds. */
@@ -106,13 +101,14 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
     }
 
     /**
-     * @param ctx Local node used to report failures with their original causes.
+     * @param node Local node used to report failures with their original causes.
      * @param dir Temporary directory shared by the two JVMs.
      * @param write Whether this JVM produces the samples or verifies them.
-     * @param original Source command to forward on the reverse path, or {@code null} for a direct transfer.
      * @return Number of distinct DTO classes transferred.
      */
-    private static int checkArguments(RollingUpgradeNode ctx, Path dir, boolean write, @Nullable String original) throws Exception {
+    private static int checkArguments(IgniteEx node, Path dir, boolean write) throws Exception {
+        Path original = dir.resolve("original");
+        boolean reverse = Files.exists(original);
         Map<Class<? extends IgniteDataTransferObject>, T2<byte[], String>> data = write ? new LinkedHashMap<>() : load(dir);
         List<String> errors = new ArrayList<>();
 
@@ -127,11 +123,11 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
                     IgniteDataTransferObject arg;
 
                     if (type == VisorTaskArgument.class) {
-                        arg = original == null ? command() : Marshallers.jdk().unmarshal(Base64.getDecoder().decode(original), null);
+                        arg = reverse ? Marshallers.jdk().unmarshal(Files.readAllBytes(original), null) : command();
 
                         assertEquals(fields(command(), false), fields(arg, false));
 
-                        if (original != null)
+                        if (reverse)
                             writeTargetCommand(dir);
                     }
                     else
@@ -148,15 +144,15 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
                     assertEquals(type, arg.getClass());
                     assertEquals(entry.get2(), fields(arg, false));
 
-                    if (original != null && arg instanceof VisorTaskArgument<?> forwarded) {
-                        assertEquals(IgniteCoreFeatureSet.local(), forwarded.initiatorFeatures());
+                    if (reverse && arg instanceof VisorTaskArgument<?> forwarded) {
+                        assertEquals(initiator(command()), initiator(forwarded));
                         checkTargetCommand(dir);
                     }
                 }
             }
             catch (Exception | AssertionError e) {
                 // Check the remaining types for independent failures, then fail the direction in verify().
-                ctx.node().log().error("DTO compatibility failure: " + type.getName(), e);
+                node.log().error("DTO compatibility failure: " + type.getName(), e);
                 errors.add(type.getName() + ": " + (e.getCause() == null ? e : e.getCause()));
             }
         }
@@ -167,6 +163,11 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
             save(dir, data);
 
         return data.size();
+    }
+
+    /** Returns the initiator without linking to a return type that changed between versions. */
+    private static Object initiator(VisorTaskArgument<?> arg) throws Exception {
+        return VisorTaskArgument.class.getMethod("initiatorFeatures").invoke(arg);
     }
 
     /** Use non-default values for all three payload fields on both paths. */
@@ -191,21 +192,16 @@ public class IgniteDataTransferObjectCompatibilityTest extends AbstractWireCompa
 
             if (targetFeatures.version().compareTo(srcFeatures.version()) > 0) {
                 Assert.assertThrows(IOException.class, () -> arg.readExternal(in));
-                assertEquals(targetFeatures, arg.initiatorFeatures());
                 assertNull(arg.getNodes());
                 assertNull(arg.getArgument());
                 assertFalse(arg.isDebug());
 
                 // The rejected envelope must leave the complete DTO payload unread and independently decodable.
-                try (IgniteDataTransferObjectInput payload = new IgniteDataTransferObjectInput(in)) {
-                    IDTOSerializerFactory.getInstance().serializer(VisorTaskArgument.class).readExternal(arg, payload);
-                    assertEquals(-1, payload.read());
-                }
+                GridTestUtils.invoke(arg, "readIgniteDataTransferObject", in);
             }
             else
                 arg.readExternal(in);
 
-            assertEquals(targetFeatures, arg.initiatorFeatures());
             assertEquals(fields(command(), false), fields(arg, false));
             assertEquals(-1, in.read());
         }

@@ -38,6 +38,7 @@ import org.apache.ignite.internal.management.api.Argument;
 import org.apache.ignite.internal.management.api.CommandUtils;
 import org.apache.ignite.internal.management.api.Positional;
 import org.apache.ignite.internal.util.typedef.X;
+import org.apache.ignite.logger.NullLogger;
 import org.apache.ignite.testframework.GridTestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
@@ -56,14 +57,15 @@ public class CommandFormatCompatibilityTest extends AbstractWireCompatibilityTes
     /** Check argument removal, position, type narrowing and new mandatory parameters. */
     @Test
     public void testOldScripts() throws Exception {
-        transfer(false, false, CommandFormatCompatibilityTest::compare);
+        runStandalone(false, CommandFormatCompatibilityTest::compare);
+        runStandalone(true, CommandFormatCompatibilityTest::compare);
     }
 
-    /** @return Number of source commands checked. New commands are allowed. */
-    private static int compare(RollingUpgradeNode ctx, Path dir, boolean write) throws Exception {
+    /** Captures the CLI schema without a server and checks old command paths with the target CLI parser. */
+    private static void compare(Path dir, boolean newer) throws Exception {
         Map<String, CommandSchema> schema = new TreeMap<>();
         IgniteCommandRegistry registry = new IgniteCommandRegistry();
-        ArgumentParser parser = new ArgumentParser(ctx.node().log(), registry, null);
+        ArgumentParser parser = new ArgumentParser(new NullLogger(), registry, null);
         List<CLIArgument<?>> common = GridTestUtils.getFieldValue(parser, "common");
         Map<String, Arg> options = new TreeMap<>();
 
@@ -76,30 +78,32 @@ public class CommandFormatCompatibilityTest extends AbstractWireCompatibilityTes
             List<Group> grps = new ArrayList<>();
 
             CommandUtils.visitCommandParams(cls, positions::add,
-                fld -> args.put(key(fld), argument(fld.getType(), fld.getAnnotation(Argument.class).optional())),
+                fld -> args.put(key(fld, positions), argument(fld.getType(), fld.getAnnotation(Argument.class).optional())),
                 (grp, fields) -> {
                     for (Field fld : fields) {
                         if (fld.isAnnotationPresent(Positional.class))
                             positions.add(fld);
 
-                        args.put(key(fld), argument(fld.getType(), true));
+                        args.put(key(fld, positions), argument(fld.getType(), true));
                     }
 
-                    Set<String> members = fields.stream().map(CommandFormatCompatibilityTest::key).collect(Collectors.toSet());
+                    Set<String> members = fields.stream().map(fld -> key(fld, positions)).collect(Collectors.toSet());
 
                     grps.add(new Group(members, grp.optional(), grp.onlyOneOf()));
                 });
 
             for (Field fld : positions)
-                args.putIfAbsent(key(fld), argument(fld.getType(), fld.getAnnotation(Argument.class).optional()));
+                args.putIfAbsent(key(fld, positions), argument(fld.getType(), fld.getAnnotation(Argument.class).optional()));
 
-            schema.put(name, new CommandSchema(args, positions.stream().map(CommandFormatCompatibilityTest::key).toList(), grps));
+            schema.put(name, new CommandSchema(args, positions.stream().map(Field::getName).toList(), grps));
         });
 
-        JSON.writerWithDefaultPrettyPrinter().writeValue(dir.resolve(write ? "source.json" : "target.json").toFile(), schema);
+        JSON.writerWithDefaultPrettyPrinter().writeValue(dir.resolve(newer ? "target.json" : "source.json").toFile(), schema);
 
-        if (write)
-            return schema.size();
+        assertFalse(schema.isEmpty());
+
+        if (!newer)
+            return;
 
         Map<String, CommandSchema> old = JSON.readValue(dir.resolve("source.json").toFile(), new TypeReference<>() {});
         List<String> errors = new ArrayList<>();
@@ -118,7 +122,7 @@ public class CommandFormatCompatibilityTest extends AbstractWireCompatibilityTes
             // The real CLI must also resolve the old spelling to an executable command and consume every path component.
             List<String> tokens = new ArrayList<>(List.of(cmd.split(" ")));
 
-            new ArgumentParser(ctx.node().log(), registry, null) {
+            new ArgumentParser(new NullLogger(), registry, null) {
                 void resolve() {
                     findCommand(tokens.iterator());
                 }
@@ -126,8 +130,12 @@ public class CommandFormatCompatibilityTest extends AbstractWireCompatibilityTes
 
             assertTrue(cmd + ": unrecognized subcommand " + tokens, tokens.isEmpty());
 
-            if (!cur.positions.stream().limit(prev.positions.size()).toList().equals(prev.positions))
-                errors.add(cmd + ": positional arguments changed " + prev.positions + " -> " + cur.positions);
+            for (int i = 0; i < prev.positions.size(); i++) {
+                int idx = cur.positions.indexOf(prev.positions.get(i));
+
+                if (idx >= 0 && idx != i)
+                    errors.add(cmd + ": positional argument moved " + prev.positions.get(i) + " from " + i + " to " + idx);
+            }
 
             prev.args.forEach((name, arg) -> {
                 Arg next = cur.args.get(name);
@@ -155,15 +163,12 @@ public class CommandFormatCompatibilityTest extends AbstractWireCompatibilityTes
         });
 
         verify(errors, old.size());
-
-        return old.size();
     }
 
-    /** Match ArgumentParser's CLI names rather than Java member names. */
-    private static String key(Field fld) {
-        String name = fld.isAnnotationPresent(Positional.class) ? fld.getName() : CommandUtils.toFormattedFieldName(fld);
-
-        return name.toLowerCase(Locale.ROOT);
+    /** Identifies positional arguments by index because scripts do not contain their Java field names. */
+    private static String key(Field fld, List<Field> positions) {
+        return fld.isAnnotationPresent(Positional.class) ? "#" + positions.indexOf(fld)
+            : CommandUtils.toFormattedFieldName(fld).toLowerCase(Locale.ROOT);
     }
 
     /** The parser accepts the same scalar literals for primitive and boxed arguments. */

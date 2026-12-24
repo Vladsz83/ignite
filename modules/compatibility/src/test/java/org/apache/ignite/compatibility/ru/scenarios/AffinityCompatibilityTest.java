@@ -36,7 +36,7 @@ import org.junit.Test;
 import static org.apache.ignite.internal.IgniteNodeAttributes.ATTR_DATA_CENTER_ID;
 
 /** Compare ordered partition assignments computed by the two builds on identical nodes. */
-public class AffinityCompatibilityTest extends AbstractWireCompatibilityTest {
+public class AffinityCompatibilityTest extends AbstractVersionCompatibilityTest {
     /** Two cells, each spanning three nodes in each of two data centers. */
     private static final int NODES = 12;
 
@@ -55,11 +55,21 @@ public class AffinityCompatibilityTest extends AbstractWireCompatibilityTest {
     /** Plain Rendezvous, same-cell backups and same-cell backups evenly split across data centers. */
     @Test
     public void testAssignments() throws Exception {
-        transfer(false, false, AffinityCompatibilityTest::assignments);
+        runStandalone(false, AffinityCompatibilityTest::assignments);
+        runStandalone(true, AffinityCompatibilityTest::assignments);
+
+        List<String> expected = Files.readAllLines(dir.resolve("source"));
+        List<String> actual = Files.readAllLines(dir.resolve("target"));
+
+        assertFalse(expected.isEmpty());
+        assertEquals(expected.size(), actual.size());
+
+        for (int i = 0; i < actual.size(); i++)
+            assertEquals(expected.get(i), actual.get(i));
     }
 
-    /** @return Number of partitions checked across the three configurations. */
-    private static int assignments(RollingUpgradeNode ctx, Path dir, boolean write) throws Exception {
+    /** Calculates assignments using only synthetic topology snapshots and the selected version's affinity implementation. */
+    private static void assignments(Path dir, boolean newer) throws Exception {
         List<String> rows = new ArrayList<>();
 
         for (Placement mode : Placement.values()) {
@@ -67,20 +77,7 @@ public class AffinityCompatibilityTest extends AbstractWireCompatibilityTest {
                 checkTopologies(mode, backups, rows);
         }
 
-        Path file = dir.resolve("assignments");
-
-        if (write)
-            Files.write(file, rows);
-        else {
-            List<String> expected = Files.readAllLines(file);
-
-            assertEquals(expected.size(), rows.size());
-
-            for (int i = 0; i < rows.size(); i++)
-                assertEquals(expected.get(i), rows.get(i));
-        }
-
-        return rows.size();
+        Files.write(dir.resolve(newer ? "target" : "source"), rows);
     }
 
     /** Rejoining with the same consistent ID must restore the original mapping despite the new UUID and order. */
@@ -149,9 +146,13 @@ public class AffinityCompatibilityTest extends AbstractWireCompatibilityTest {
 
     /** Stable identity and placement attributes, distinct discovery identity per join. */
     private static ClusterNode node(int idx, int order) {
-        GridTestNode node = new GridTestNode(new UUID(1, order));
+        GridTestNode node = new GridTestNode(new UUID(1, order)) {
+            /** {@inheritDoc} */
+            @Override public Object consistentId() {
+                return "server-" + idx;
+            }
+        };
 
-        node.setConsistentId("server-" + idx);
         node.order(order);
         node.addAttribute("cell", "cell-" + idx / 6);
         node.addAttribute(ATTR_DATA_CENTER_ID, "dc-" + idx % 2);

@@ -28,6 +28,7 @@ import org.apache.ignite.IgniteCache;
 import org.apache.ignite.cache.affinity.rendezvous.RendezvousAffinityFunction;
 import org.apache.ignite.cache.query.SqlFieldsQuery;
 import org.apache.ignite.configuration.CacheConfiguration;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.cdc.CdcConsumerState;
 import org.apache.ignite.internal.cdc.CdcMode;
 import org.apache.ignite.internal.pagemem.wal.IgniteWriteAheadLogManager;
@@ -48,11 +49,10 @@ import org.apache.ignite.maintenance.MaintenanceTask;
 import org.junit.Test;
 
 import static org.apache.ignite.cache.CacheAtomicityMode.TRANSACTIONAL;
-import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.Storage.PDS;
 import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 
 /** Reopen the same node directory without a peer from which missing data could be rebalanced. */
-public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest {
+public class PersistentStoreCompatibilityTest extends AbstractVersionCompatibilityTest {
     /** Persistent user cache. */
     private static final String CACHE = "ru-persistent";
 
@@ -70,20 +70,20 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
 
     /** Use the node's persistent identifier and the original cluster ID to guard against a fresh store. */
     private void reopen(boolean reverse) throws Exception {
-        RollingUpgradeConfig cfg = new RollingUpgradeConfig(PDS).withWalCompaction();
-        String id = runIsolated(cfg, reverse, false, PersistentStoreCompatibilityTest::writeStore);
+        compactWal = true;
+        runIsolated(reverse, Mode.PDS, PersistentStoreCompatibilityTest::writeStore);
 
         // The writer defragments the store. The other build must understand its completion marker and remaining task.
-        runIsolated(cfg, reverse, false, PersistentStoreCompatibilityTest::finishDefragmentation);
-        runIsolated(cfg, !reverse, false, PersistentStoreCompatibilityTest::checkMaintenance);
-        assertEquals(id, runIsolated(cfg, !reverse, false, PersistentStoreCompatibilityTest::readStore));
+        runIsolated(reverse, Mode.PDS, (node, dir) -> finishDefragmentation(node));
+        runIsolated(!reverse, Mode.PDS, (node, dir) -> checkMaintenance(node));
+        runIsolated(!reverse, Mode.PDS, PersistentStoreCompatibilityTest::readStore);
     }
 
     /** Create a cache, a SQL table and an index, then inventory the checkpointed store. */
-    private static String writeStore(RollingUpgradeNode ctx) throws Exception {
+    private static void writeStore(IgniteEx node, Path dir) throws Exception {
         CacheConfiguration<Integer, String> cfg = new CacheConfiguration<Integer, String>(CACHE)
             .setAtomicityMode(TRANSACTIONAL).setAffinity(new RendezvousAffinityFunction(false, 32));
-        IgniteCache<Integer, String> cache = ctx.node().createCache(cfg);
+        IgniteCache<Integer, String> cache = node.createCache(cfg);
 
         for (int i = 0; i < 1024; i++)
             cache.put(i, "value-" + i);
@@ -91,14 +91,14 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
         sql(cache, "CREATE TABLE RuStore (id INT PRIMARY KEY, val INT)");
         sql(cache, "CREATE INDEX RuStoreIdx ON RuStore (val)");
         sql(cache, "INSERT INTO RuStore (id, val) VALUES (1, 42), (2, 43)");
-        ctx.checkpoint();
+        checkpoint(node);
 
-        NodeFileTree tree = ctx.node().context().pdsFolderResolver().fileTree();
+        NodeFileTree tree = node.context().pdsFolderResolver().fileTree();
 
-        saveWalArchives(ctx, tree, cache);
-        saveCdcState(ctx, tree);
-        assertEquals(ScheduleResult.SUCCESS, ctx.node().context().defragmentation().schedule(List.of(CACHE)));
-        ctx.node().context().maintenanceRegistry().registerMaintenanceTask(new MaintenanceTask("ru-check", "Verify store", "cache=42"));
+        saveWalArchives(node, tree, cache);
+        saveCdcState(node, tree);
+        assertEquals(ScheduleResult.SUCCESS, node.context().defragmentation().schedule(List.of(CACHE)));
+        node.context().maintenanceRegistry().registerMaintenanceTask(new MaintenanceTask("ru-check", "Verify store", "cache=42"));
 
         assertTrue(tree.maintenanceFile().isFile());
         assertTrue(tree.cacheConfigurationFile(cfg).isFile());
@@ -113,21 +113,21 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
                 .forEach(path -> X.println("[Compatibility] PDS file: " + path));
         }
 
-        return ctx.node().cluster().id().toString();
+        Files.writeString(dir.resolve("cluster-id"), node.cluster().id().toString());
     }
 
     /** Preserve each archive form before Ignite removes the raw segment or truncates old history. */
-    private static void saveWalArchives(RollingUpgradeNode ctx, NodeFileTree tree, IgniteCache<Integer, String> cache) throws Exception {
-        IgniteWriteAheadLogManager wal = ctx.node().context().cache().context().wal();
+    private static void saveWalArchives(IgniteEx node, NodeFileTree tree, IgniteCache<Integer, String> cache) throws Exception {
+        IgniteWriteAheadLogManager wal = node.context().cache().context().wal();
         WALPointer ptr;
 
-        ctx.node().context().cache().context().database().checkpointReadLock();
+        node.context().cache().context().database().checkpointReadLock();
 
         try {
             ptr = wal.log(new ClusterSnapshotRecord("ru-archive-marker"), RolloverType.CURRENT_SEGMENT);
         }
         finally {
-            ctx.node().context().cache().context().database().checkpointReadUnlock();
+            node.context().cache().context().database().checkpointReadUnlock();
         }
 
         File raw = tree.walArchiveSegment(ptr.index());
@@ -140,7 +140,7 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
         // The compressor requires a completed checkpoint beyond the segment being compacted.
         for (int i = 0; i < 2; i++) {
             cache.put(i, "value-" + i);
-            ctx.checkpoint();
+            checkpoint(node);
         }
 
         assertTrue("WAL segment was not compacted", waitForCondition(zip::isFile, 30_000));
@@ -148,7 +148,7 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
     }
 
     /** Pass one file at a time so the iterator cannot choose the other copy of the same segment. */
-    private static void checkWalArchives(RollingUpgradeNode ctx, NodeFileTree tree) throws Exception {
+    private static void checkWalArchives(IgniteEx node, NodeFileTree tree) throws Exception {
         File[] samples = new File(tree.root(), "archive-samples").listFiles();
 
         assertNotNull(samples);
@@ -156,10 +156,10 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
 
         for (File file : samples) {
             IteratorParametersBuilder params = new IteratorParametersBuilder().filesOrDirs(file)
-                .sharedContext(ctx.node().context().cache().context());
+                .sharedContext(node.context().cache().context());
             int found = 0;
 
-            try (WALIterator it = new IgniteWalIteratorFactory(ctx.node().log()).iterator(params)) {
+            try (WALIterator it = new IgniteWalIteratorFactory(node.log()).iterator(params)) {
                 while (it.hasNextX()) {
                     if (it.nextX().get2() instanceof ClusterSnapshotRecord rec && "ru-archive-marker".equals(rec.clusterSnapshotName()))
                         found++;
@@ -171,10 +171,10 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
     }
 
     /** Non-default state distinguishes a successful read from CDC's fallback on a missing or corrupt file. */
-    private static void saveCdcState(RollingUpgradeNode ctx, NodeFileTree tree) throws Exception {
+    private static void saveCdcState(IgniteEx node, NodeFileTree tree) throws Exception {
         Files.createDirectories(tree.cdcState());
 
-        CdcConsumerState state = new CdcConsumerState(ctx.node().log(), tree);
+        CdcConsumerState state = new CdcConsumerState(node.log(), tree);
 
         state.saveWal(new T2<>(new WALPointer(17, 256, 0), 3));
         state.saveTypes(Map.of(1, 100L, 2, 200L));
@@ -184,24 +184,22 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
     }
 
     /** Wait for the writer to finish rewriting partitions and indexes before starting the reader. */
-    private static boolean finishDefragmentation(RollingUpgradeNode ctx) throws Exception {
-        assertTrue(ctx.node().context().maintenanceRegistry().isMaintenanceMode());
+    private static void finishDefragmentation(IgniteEx node) throws Exception {
+        assertTrue(node.context().maintenanceRegistry().isMaintenanceMode());
 
-        GridCacheDatabaseSharedManager db = (GridCacheDatabaseSharedManager)ctx.node().context().cache().context().database();
+        GridCacheDatabaseSharedManager db = (GridCacheDatabaseSharedManager)node.context().cache().context().database();
 
         db.defragmentationManager().completionFuture().get(60_000);
 
-        NodeFileTree tree = ctx.node().context().pdsFolderResolver().fileTree();
+        NodeFileTree tree = node.context().pdsFolderResolver().fileTree();
         CacheFileTree files = tree.cacheTree(new CacheConfiguration<>(CACHE));
 
         assertTrue(files.defragmentationCompletionMarkerFile().isFile());
-
-        return true;
     }
 
     /** The new process must discover the original task before activation and allow removing it. */
-    private static boolean checkMaintenance(RollingUpgradeNode ctx) {
-        MaintenanceRegistry registry = ctx.node().context().maintenanceRegistry();
+    private static void checkMaintenance(IgniteEx node) {
+        MaintenanceRegistry registry = node.context().maintenanceRegistry();
 
         assertTrue(registry.isMaintenanceMode());
 
@@ -211,30 +209,28 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
         assertEquals("Verify store", task.description());
         assertEquals("cache=42", task.parameters());
         assertTrue(registry.unregisterMaintenanceTask(task.name()));
-
-        return true;
     }
 
     /** Read restored configuration, data pages, schema and indexed data before any new user writes. */
-    private static String readStore(RollingUpgradeNode ctx) throws Exception {
-        assertFalse(ctx.node().context().maintenanceRegistry().isMaintenanceMode());
+    private static void readStore(IgniteEx node, Path dir) throws Exception {
+        assertFalse(node.context().maintenanceRegistry().isMaintenanceMode());
 
-        NodeFileTree tree = ctx.node().context().pdsFolderResolver().fileTree();
-        CdcConsumerState state = new CdcConsumerState(ctx.node().log(), tree);
+        NodeFileTree tree = node.context().pdsFolderResolver().fileTree();
+        CdcConsumerState state = new CdcConsumerState(node.log(), tree);
 
         assertEquals(new T2<>(new WALPointer(17, 256, 0), 3), state.loadWalState());
         assertEquals(Map.of(1, 100L, 2, 200L), state.loadTypesState());
         assertEquals(Set.of(new T2<>(1, (byte)0), new T2<>(2, (byte)1)), state.loadMappingsState());
         assertEquals(Map.of(42, 300L), state.loadCaches());
         assertEquals(CdcMode.CDC_UTILITY_ACTIVE, state.loadCdcMode());
-        checkWalArchives(ctx, tree);
+        checkWalArchives(node, tree);
 
-        IgniteCache<Integer, String> cache = ctx.node().cache(CACHE);
+        IgniteCache<Integer, String> cache = node.cache(CACHE);
 
         assertNotNull(cache);
         assertFalse(tree.cacheTree(new CacheConfiguration<>(CACHE)).defragmentationCompletionMarkerFile().exists());
         assertEquals(TRANSACTIONAL, cache.getConfiguration(CacheConfiguration.class).getAtomicityMode());
-        assertEquals(32, ctx.node().affinity(CACHE).partitions());
+        assertEquals(32, node.affinity(CACHE).partitions());
         assertEquals(1024, cache.size());
 
         for (int i = 0; i < 1024; i++)
@@ -246,11 +242,11 @@ public class PersistentStoreCompatibilityTest extends AbstractRollingUpgradeTest
         assertTrue(plan, plan.contains("RUSTOREIDX"));
         assertEquals(List.of(List.of(1)), sql(cache, qry));
 
-        return ctx.node().cluster().id().toString();
+        assertEquals(Files.readString(dir.resolve("cluster-id")), node.cluster().id().toString());
     }
 
     /** Execute in the public schema with the H2 engine. */
     private static List<List<?>> sql(IgniteCache<?, ?> cache, String stmt) {
-        return cache.query(new SqlFieldsQuery(stmt + " /*+ QUERY_ENGINE('h2') */").setSchema("PUBLIC")).getAll();
+        return cache.query(new SqlFieldsQuery(stmt).setSchema("PUBLIC")).getAll();
     }
 }

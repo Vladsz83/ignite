@@ -18,7 +18,6 @@
 package org.apache.ignite.compatibility.ru.scenarios;
 
 import java.io.InputStream;
-import java.io.Serializable;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -48,10 +47,10 @@ import org.apache.ignite.internal.processors.affinity.AffinityTopologyVersion;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.CoreFeatureRegistry;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteFeature;
+import org.apache.ignite.internal.thread.context.OperationContextSnapshotMessage;
 import org.apache.ignite.internal.util.GridLongList;
 import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.X;
-import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.marshaller.Marshallers;
 import org.apache.ignite.plugin.extensions.communication.Message;
@@ -62,10 +61,8 @@ import org.springframework.asm.ClassVisitor;
 import org.springframework.asm.FieldVisitor;
 import org.springframework.asm.Opcodes;
 
-import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.Storage.IN_MEMORY;
-
 /** Exchange bytes and independently captured field values between two isolated builds. */
-public abstract class AbstractWireCompatibilityTest extends AbstractRollingUpgradeTest {
+public abstract class AbstractWireCompatibilityTest extends AbstractVersionCompatibilityTest {
     /** JSON is used only for the reference values, never to decode the wire data. */
     static final ObjectMapper JSON = new ObjectMapper();
 
@@ -109,36 +106,6 @@ public abstract class AbstractWireCompatibilityTest extends AbstractRollingUpgra
         });
     }
 
-    /** Execute a probe on each side, creating the receiver only after the writer has stopped. */
-    void transfer(boolean reverse, Probe probe) throws Exception {
-        transfer(reverse, true, probe);
-    }
-
-    /** Formats persisted outside rolling upgrade also need to work with upgrade mode disabled. */
-    void transfer(boolean reverse, boolean upgrade, Probe probe) throws Exception {
-        RollingUpgradeConfig cfg = new RollingUpgradeConfig(IN_MEMORY);
-        Path dir = Files.createTempDirectory("ignite-wire-");
-        String path = dir.toString();
-
-        try {
-            String written = runIsolated(cfg, reverse, upgrade, ctx -> probe.run(ctx, Path.of(path), true));
-            String read = runIsolated(cfg, !reverse, upgrade, ctx -> probe.run(ctx, Path.of(path), false));
-
-            assertEquals("Number of objects read", written, read);
-            assertTrue(Integer.parseInt(read) > 0);
-        }
-        finally {
-            U.delete(dir.toFile());
-        }
-    }
-
-    /** Run in the child JVM so that only its own classes are resolved. */
-    @FunctionalInterface
-    interface Probe extends Serializable {
-        /** @return Number of objects written or read. */
-        int run(RollingUpgradeNode ctx, Path dir, boolean write) throws Exception;
-    }
-
     /** Transport the entire map without loading message or DTO classes in the parent. */
     static <K> void save(Path dir, Map<K, T2<byte[], String>> data) throws Exception {
         Files.write(dir.resolve("payload"), Marshallers.jdk().marshal(data));
@@ -175,8 +142,8 @@ public abstract class AbstractWireCompatibilityTest extends AbstractRollingUpgra
             }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         }
 
-        // Hand-written DTO serializers, e.g. distributed metastorage history, need not declare @Order.
-        if (gates.isEmpty() && IgniteDataTransferObject.class.isAssignableFrom(cls)) {
+        // A hand-written serializer can replace a generated one without changing the payload fields.
+        if (gates.isEmpty() && (IgniteDataTransferObject.class.isAssignableFrom(cls) || cls == OperationContextSnapshotMessage.class)) {
             for (Field fld : cls.getDeclaredFields()) {
                 if (!Modifier.isStatic(fld.getModifiers()) && !Modifier.isTransient(fld.getModifiers()) && !fld.isSynthetic())
                     gates.put(fld.getName(), null);

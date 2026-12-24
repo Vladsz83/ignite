@@ -26,50 +26,44 @@ import org.apache.ignite.Ignition;
 import org.apache.ignite.binary.BinaryType;
 import org.apache.ignite.client.IgniteClient;
 import org.apache.ignite.configuration.ClientConfiguration;
-import org.apache.ignite.configuration.ClientConnectorConfiguration;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.lang.IgniteCallable;
 import org.junit.Test;
 
-import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.Storage.PDS;
-
 /** Read types created by either build on both servers, through thin clients and after a PDS restart. */
-public class BinaryMetadataCompatibilityTest extends AbstractRollingUpgradeTest {
+public class BinaryMetadataCompatibilityTest extends AbstractVersionCompatibilityTest {
     /** Publish metadata on the source server. */
     @Test
     public void testSourceToTarget() throws Exception {
-        assertEquals("true", runOnMixedCluster(false, BinaryMetadataCompatibilityTest::checkClusterTypes));
+        runOnMixedCluster((node, dir) -> {
+            node.compute(node.cluster().forRemotes()).run(() -> publish(Ignition.localIgnite().binary()));
+            checkClusterTypes(node);
+        });
     }
 
     /** Publish metadata on the target server. */
     @Test
     public void testTargetToSource() throws Exception {
-        assertEquals("true", runOnMixedCluster(true, BinaryMetadataCompatibilityTest::checkClusterTypes));
+        runOnMixedCluster((node, dir) -> {
+            publish(node.binary());
+            checkClusterTypes(node);
+        });
     }
 
     /** Check persisted metadata before any local registration on the new version. */
     @Test
     public void testPersistedTypes() throws Exception {
-        RollingUpgradeConfig cfg = new RollingUpgradeConfig(PDS);
-
-        runIsolated(cfg, false, false, ctx -> {
-            publish(ctx.node().binary());
-            ctx.checkpoint();
-
-            return true;
+        runIsolated(false, Mode.PDS, (node, dir) -> {
+            publish(node.binary());
+            checkpoint(node);
         });
 
-        runIsolated(cfg, true, false, ctx -> {
-            checkTypes(ctx.node().binary());
-
-            return true;
-        });
+        runIsolated(true, Mode.PDS, (node, dir) -> checkTypes(node.binary()));
     }
 
     /** Use a fresh thin client per endpoint so its local metadata cache cannot hide a missing type. */
-    private static boolean checkClusterTypes(RollingUpgradeNode ctx) {
-        publish(ctx.node().binary());
-
-        Collection<UUID> checked = ctx.node().compute(ctx.node().cluster().forServers()).broadcast((IgniteCallable<UUID>)() -> {
+    private static void checkClusterTypes(IgniteEx node) {
+        Collection<UUID> checked = node.compute(node.cluster().forServers()).broadcast((IgniteCallable<UUID>)() -> {
             checkTypes(Ignition.localIgnite().binary());
 
             return Ignition.localIgnite().cluster().localNode().id();
@@ -79,14 +73,12 @@ public class BinaryMetadataCompatibilityTest extends AbstractRollingUpgradeTest 
 
         for (int i = 1; i <= 2; i++) {
             ClientConfiguration cfg = new ClientConfiguration().setPartitionAwarenessEnabled(false).setClusterDiscoveryEnabled(false)
-                .setAddresses("127.0.0.1:" + (ClientConnectorConfiguration.DFLT_PORT + i));
+                .setAddresses(address(i));
 
             try (IgniteClient client = Ignition.startClient(cfg)) {
                 checkTypes(client.binary());
             }
         }
-
-        return true;
     }
 
     /** Register two types and add a second schema to the first. */

@@ -33,6 +33,7 @@ import com.fasterxml.jackson.annotation.JsonAutoDetect.Visibility;
 import com.fasterxml.jackson.annotation.PropertyAccessor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.pagemem.wal.record.CdcDataRecord;
 import org.apache.ignite.internal.pagemem.wal.record.DataEntry;
 import org.apache.ignite.internal.pagemem.wal.record.DataRecord;
@@ -61,6 +62,7 @@ import org.apache.ignite.internal.processors.cache.persistence.wal.serializer.Re
 import org.apache.ignite.internal.processors.cache.persistence.wal.serializer.SegmentHeader;
 import org.apache.ignite.internal.processors.cache.version.GridCacheVersion;
 import org.apache.ignite.internal.util.typedef.X;
+import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.marshaller.Marshallers;
 import org.apache.ignite.testframework.wal.record.RecordUtils;
 import org.junit.Assert;
@@ -78,17 +80,17 @@ public class WalRecordCompatibilityTest extends AbstractWireCompatibilityTest {
     /** Read each supported source record, including its pointer and CRC, with the target serializer. */
     @Test
     public void testReadOldRecords() throws Exception {
-        transfer(false, false, WalRecordCompatibilityTest::records);
+        transfer(false, Mode.IN_MEMORY, WalRecordCompatibilityTest::records);
     }
 
     /** @return Number of record types written by the source build. */
-    private static int records(RollingUpgradeNode ctx, Path dir, boolean write) throws Exception {
-        ctx.node().createCache(CACHE);
+    private static int records(IgniteEx node, Path dir, boolean write) throws Exception {
+        node.createCache(CACHE);
 
         Path file = dir.resolve("records");
         Path values = dir.resolve("fields.json");
         int v = write ? RecordSerializerFactory.LATEST_SERIALIZER_VERSION : header(dir, false).getSerializerVersion();
-        RecordSerializer ser = new RecordSerializerFactoryImpl(ctx.node().context().cache().context()).createSerializer(v);
+        RecordSerializer ser = new RecordSerializerFactoryImpl(node.context().cache().context()).createSerializer(v);
         List<String> errors = new ArrayList<>();
         Map<Integer, byte[]> records = new LinkedHashMap<>();
 
@@ -120,7 +122,17 @@ public class WalRecordCompatibilityTest extends AbstractWireCompatibilityTest {
                     assertNotNull(type.name(), rec);
 
                     if (type != RecordType.SWITCH_SEGMENT_RECORD && !RecordUtils.isIncludeIntoLog(rec)) {
-                        X.println("[Compatibility] No standalone WAL fixture: " + type);
+                        // Reserved IDs, rejected legacy records and encryption wrappers have no standalone writer.
+                        switch (type) {
+                            case BTREE_PAGE_INNER_REPLACE, BTREE_FORWARD_PAGE_SPLIT, BTREE_PAGE_MERGE,
+                                RESERVED, RESERVED_IDX2, MVCC_DATA_PAGE_MARK_UPDATED_RECORD, MVCC_DATA_PAGE_TX_STATE_HINT_UPDATED_RECORD,
+                                MVCC_DATA_PAGE_NEW_TX_STATE_HINT_UPDATED_RECORD, MVCC_DATA_RECORD, MVCC_TX_RECORD,
+                                CONSISTENT_CUT, MASTER_KEY_CHANGE_RECORD, OUT_OF_ORDER_UPDATE, PARTITION_META_PAGE_DELTA_RECORD_V4,
+                                DATA_PAGE_FRAGMENTED_UPDATE_RECORD, ENCRYPTED_RECORD, ENCRYPTED_RECORD_V2, ENCRYPTED_DATA_RECORD,
+                                ENCRYPTED_DATA_RECORD_V2, ENCRYPTED_DATA_RECORD_V3, ENCRYPTED_OUT_OF_ORDER_UPDATE ->
+                                X.println("[Compatibility] No standalone WAL writer: " + type);
+                            default -> fail("Missing WAL sample: " + type);
+                        }
 
                         continue;
                     }
@@ -171,7 +183,7 @@ public class WalRecordCompatibilityTest extends AbstractWireCompatibilityTest {
                     assertEquals(bytes.length, rec.position().length());
 
                     if (type == RecordType.CDC_DATA_RECORD || type == RecordType.DATA_RECORD_V2)
-                        rec = checkData(ctx, type, (DataRecord)rec);
+                        rec = checkData(node, type, (DataRecord)rec);
                     else
                         assertEquals(type.name(), expected.get(entry.getKey().toString()), payload(rec));
 
@@ -200,7 +212,14 @@ public class WalRecordCompatibilityTest extends AbstractWireCompatibilityTest {
                     continue;
 
                 fld.setAccessible(true);
-                fields.put(cls.getSimpleName() + '.' + fld.getName(), fld.get(rec));
+
+                Object val = fld.get(rec);
+
+                // The page creation version on disk contains only these five values, regardless of the Java class layout.
+                if (val instanceof IgniteProductVersion ver)
+                    val = List.of(ver.major(), ver.minor(), ver.maintenance(), ver.revisionTimestamp(), ver.revisionHash());
+
+                fields.put(cls.getSimpleName() + '.' + fld.getName(), val);
             }
         }
 
@@ -237,9 +256,9 @@ public class WalRecordCompatibilityTest extends AbstractWireCompatibilityTest {
     }
 
     /** Compare logical values before re-encoding. A symmetric reader/writer bug can preserve identical bytes. */
-    private static DataRecord checkData(RollingUpgradeNode ctx, RecordType type, DataRecord actual) throws Exception {
+    private static DataRecord checkData(IgniteEx node, RecordType type, DataRecord actual) throws Exception {
         DataRecord expected = dataRecord(type);
-        CacheObjectContext coCtx = ctx.node().cachex(CACHE).context().cacheObjectContext();
+        CacheObjectContext coCtx = node.cachex(CACHE).context().cacheObjectContext();
 
         assertEquals(expected.timestamp(), actual.timestamp());
         assertEquals(expected.entryCount(), actual.entryCount());

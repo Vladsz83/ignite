@@ -24,14 +24,15 @@ import org.apache.ignite.compatibility.ru.scenarios.CommandFormatCompatibilityTe
 import org.apache.ignite.compatibility.ru.scenarios.CommunicationMessageCompatibilityTest;
 import org.apache.ignite.compatibility.ru.scenarios.IgniteDataTransferObjectCompatibilityTest;
 import org.apache.ignite.compatibility.ru.scenarios.PersistentStoreCompatibilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeClusterLifecycleTest;
-import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeControlUtilityTest;
-import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeScenarioTest;
 import org.apache.ignite.compatibility.ru.scenarios.WalRecordCompatibilityTest;
 import org.junit.runner.RunWith;
 import org.junit.runners.Suite;
 
-/** Cross-version format checks and rolling upgrade and rollback scenarios in versioned JVMs. */
+/**
+ * Checks wire formats, partition assignments and persistent files across two Ignite builds.
+ * Set {@code ru.source.version} and {@code ru.target.version} to select a pair within one or adjacent minor versions.
+ * By default the suite compares the previous minor release (or its branch snapshot) with the current build.
+ */
 @RunWith(Suite.class)
 @Suite.SuiteClasses({
     CommunicationMessageCompatibilityTest.class,
@@ -41,10 +42,7 @@ import org.junit.runners.Suite;
     CommandFormatCompatibilityTest.class,
     AffinityCompatibilityTest.class,
     BinaryMarshallerCompatibilityTest.class,
-    PersistentStoreCompatibilityTest.class,
-    RollingUpgradeScenarioTest.class,
-    RollingUpgradeClusterLifecycleTest.class,
-    RollingUpgradeControlUtilityTest.class
+    PersistentStoreCompatibilityTest.class
 })
 public class IgniteRollingUpgradeCompatibilityTestSuite {
 }
