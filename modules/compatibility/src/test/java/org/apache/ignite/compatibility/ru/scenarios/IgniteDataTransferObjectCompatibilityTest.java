@@ -34,6 +34,8 @@ import org.apache.ignite.indexing.IndexingQueryEngineConfiguration;
 import org.apache.ignite.internal.IgniteEx;
 import org.apache.ignite.internal.Order;
 import org.apache.ignite.internal.dto.IgniteDataTransferObject;
+import org.apache.ignite.internal.management.property.PropertyOperationResult;
+import org.apache.ignite.internal.management.property.PropertySetCommandArg;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteCoreFeature;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteCoreFeatureSet;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteFeatureSet;
@@ -67,13 +69,8 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
     /** Checks that the newer build can read DTOs produced by the older build. */
     @Test
     public void testSourceToTarget() throws Exception {
-        runIsolated(false, (node, dir) -> {
-            Files.write(dir.resolve("initiator"), Marshallers.jdk().marshal(IgniteCoreFeatureSet.local()));
-
-            exchange(node, dir, true, null);
-        });
-
-        runIsolated(true, (node, dir) -> exchange(node, dir, false, null));
+        runIsolated(false, (node, dir) -> writeSamples(dir, IgniteCoreFeatureSet.local(), null));
+        runIsolated(true, IgniteDataTransferObjectCompatibilityTest::readSamples);
     }
 
     /**
@@ -83,13 +80,17 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
     @Test
     public void testTargetToSource() throws Exception {
         runIsolated(false, (node, dir) -> {
-            // Keep the expected schema independent of VisorTaskArgument.readExternal on the receiving build.
-            Files.write(dir.resolve("initiator"), Marshallers.jdk().marshal(IgniteCoreFeatureSet.local()));
-            Files.write(dir.resolve("original"), Marshallers.jdk().marshal(command()));
+            IgniteCoreFeatureSet features = IgniteCoreFeatureSet.local();
+
+            Files.write(dir.resolve("initiator"), Marshallers.jdk().marshal(features));
+            Files.write(dir.resolve("original"), Marshallers.jdk().marshal(writeSample(VisorTaskArgument.class, features, 0, null)));
         });
 
         runIsolated(true, (node, dir) -> {
-            exchange(node, dir, true, dir.resolve("original"));
+            IgniteCoreFeatureSet features = Marshallers.jdk().unmarshal(Files.readAllBytes(dir.resolve("initiator")), null);
+            T2<byte[], String> original = Marshallers.jdk().unmarshal(Files.readAllBytes(dir.resolve("original")), null);
+
+            writeSamples(dir, features, original);
 
             try (ObjectOutputStream out = new ObjectOutputStream(Files.newOutputStream(dir.resolve("target-command")))) {
                 out.writeObject(IgniteCoreFeatureSet.local());
@@ -98,7 +99,7 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
         });
 
         runIsolated(false, (node, dir) -> {
-            exchange(node, dir, false, null);
+            readSamples(node, dir);
 
             checkTargetCommand(dir);
         });
@@ -124,167 +125,186 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
         return types;
     }
 
-    /** Writes or checks all samples using the original initiator's features on both builds. */
-    private static void exchange(IgniteEx node, Path dir, boolean write, @Nullable Path original) throws Exception {
-        IgniteCoreFeatureSet features = Marshallers.jdk().unmarshal(Files.readAllBytes(dir.resolve("initiator")), null);
+    /** Installs the original initiator's features. Ignite 2.19 has no operation context for DTOs. */
+    private static @Nullable Scope initiatorScope(IgniteCoreFeatureSet features) {
+        return VER.minor() == 19 ? null : OperationContext.set(OP_FEATURES_ATTR, new IgniteNodeFeatureSet(features));
+    }
 
-        // The 2.19 IDTO serializer takes no schema argument and has no operation-context attribute.
-        IgniteNodeFeatureSet initiator = VER.minor() == 19 ? null : new IgniteNodeFeatureSet(features);
+    /**
+     * Writes a map per variant and records the first writer failure for each DTO.
+     * Each key is the DTO's binary name from {@link Class#getName()}. Using {@code Class} keys would require
+     * the reader to resolve every DTO class when deserializing the map. With names, the reader can report
+     * a missing class when it reads that DTO and continue checking the remaining entries.
+     */
+    private static void writeSamples(Path dir, IgniteCoreFeatureSet features, @Nullable T2<byte[], String> original) throws Exception {
+        if (original == null)
+            Files.write(dir.resolve("initiator"), Marshallers.jdk().marshal(features));
 
-        // Report the first failing variant of each type, but still check the remaining variants.
+        Set<Class<? extends IgniteDataTransferObject>> types = dtoTypes();
         Map<String, String> errors = new TreeMap<>();
-        Set<Class<? extends IgniteDataTransferObject>> types = write ? dtoTypes() : Set.of();
 
-        if (write && !types.contains(VisorTaskArgument.class))
-            errors.put(VisorTaskArgument.class.getName(), "writer: missing management envelope");
+        assertTrue("Missing management envelope", types.contains(VisorTaskArgument.class));
 
         int cnt = 0;
 
-        try (Scope ignored = initiator == null ? null : OperationContext.set(OP_FEATURES_ATTR, initiator)) {
+        try (Scope ignored = initiatorScope(features)) {
             for (int variant = 0; variant < DtoSamples.VARIANTS; variant++) {
-                Path payload = dir.resolve("samples-" + variant);
+                Map<String, T2<byte[], String>> data = new LinkedHashMap<>();
 
-                cnt += write ? writeSamples(payload, types, original, features, variant, errors)
-                    : readSamples(payload, features, variant, errors);
+                for (Class<? extends IgniteDataTransferObject> type : types) {
+                    if ((type == VisorTaskArgument.class && variant > 0) || (type == VisorTaskResult.class && variant > 1))
+                        continue;
+
+                    try {
+                        data.put(type.getName(), writeSample(type, features, variant, original));
+                    }
+                    catch (Exception | LinkageError e) {
+                        errors.putIfAbsent(type.getName(), "writer [variant=" + variant + "]: " + X.getThrowableList(e));
+                    }
+                }
+
+                Files.write(dir.resolve("samples-" + variant), Marshallers.jdk().marshal(data));
+
+                cnt += data.size();
             }
         }
 
-        Path manifest = dir.resolve("manifest");
+        Files.write(dir.resolve("manifest"), Marshallers.jdk().marshal(new T2<>(cnt, errors)));
 
-        if (write) {
-            Files.write(manifest, Marshallers.jdk().marshal(new T2<>(cnt, errors)));
-
-            X.println("[Compatibility] DTO types: " + types.size() + ", samples written: " + cnt + ", failures: " + errors.size());
-        }
-        else {
-            T2<Integer, Map<String, String>> written = Marshallers.jdk().unmarshal(Files.readAllBytes(manifest), null);
-
-            written.get2().forEach((name, err) -> errors.merge(name, err, (read, writeErr) -> writeErr + "; " + read));
-            errors.forEach((name, err) -> node.log().error(name + ": " + err));
-
-            assertTrue("Incompatible DTOs: " + errors.size() + ": " + errors.entrySet().stream().limit(3).toList(), errors.isEmpty());
-            assertEquals("Number of samples read", written.get1().intValue(), cnt);
-            assertTrue("No samples written", cnt > 0);
-        }
+        X.println("[Compatibility] DTO types: " + types.size() + ", samples written: " + cnt + ", failures: " + errors.size());
     }
 
-    /** Writes independently decodable samples and keeps going after a single writer failure. */
-    private static int writeSamples(
-        Path payload,
-        Set<Class<? extends IgniteDataTransferObject>> types,
-        @Nullable Path original,
+    /** Captures fields before serialization and preserves the original JSON when forwarding a command. */
+    private static T2<byte[], String> writeSample(
+        Class<? extends IgniteDataTransferObject> type,
         IgniteCoreFeatureSet features,
         int variant,
-        Map<String, String> errors
+        @Nullable T2<byte[], String> original
     ) throws Exception {
-        // Encode Class keys by name so one missing class cannot prevent decoding the rest of the map.
-        Map<String, T2<byte[], String>> data = new LinkedHashMap<>();
+        Object arg;
+        String expected;
 
-        for (Class<? extends IgniteDataTransferObject> type : types) {
-            if ((type == VisorTaskArgument.class && variant > 0) || (type == VisorTaskResult.class && variant > 1))
-                continue;
+        if (type == VisorTaskArgument.class) {
+            arg = original == null ? command() : readSample(type.getName(), original, features);
+            expected = original == null ? snapshot(arg, features, null) : original.get2();
+        }
+        else if (type == VisorTaskResult.class) {
+            PropertyOperationResult res = variant == 0 ? new PropertyOperationResult("result") : null;
+            IOException err = variant == 0 ? null : new IOException("error");
 
-            try {
-                IgniteDataTransferObject arg;
+            arg = VER.minor() == 19
+                ? VisorTaskResult.class.getConstructor(Object.class, Exception.class).newInstance(res, err)
+                : new VisorTaskResult<>(res, err, OperationContext.get(OP_FEATURES_ATTR));
 
-                if (type == VisorTaskArgument.class)
-                    arg = original == null ? command() : Marshallers.jdk().unmarshal(Files.readAllBytes(original), null);
-                else if (type == VisorTaskResult.class) {
-                    String res = variant == 0 ? "result" : null;
-                    IOException err = variant == 0 ? null : new IOException("error");
-
-                    arg = VER.minor() == 19
-                        ? VisorTaskResult.class.getConstructor(Object.class, Exception.class).newInstance(res, err)
-                        : new VisorTaskResult<>(res, err, OperationContext.get(OP_FEATURES_ATTR));
-                }
-                else
-                    arg = U.newInstance(type);
-
-                // A forwarding node must preserve the original payload, even if its own reader lost a field.
-                String expected = snapshot(type == VisorTaskArgument.class ? command() : arg, true, features, variant);
-
-                data.put(type.getName(), new T2<>(Marshallers.jdk().marshal(arg), expected));
-            }
-            catch (Exception | LinkageError e) {
-                errors.putIfAbsent(type.getName(), "writer [variant=" + variant + "]: " + X.getThrowableList(e));
-            }
+            expected = snapshot(arg, features, null);
+        }
+        else {
+            arg = U.newInstance(type);
+            expected = snapshot(arg, features, variant);
         }
 
-        Files.write(payload, Marshallers.jdk().marshal(data));
-
-        return data.size();
+        return new T2<>(Marshallers.jdk().marshal(arg), expected);
     }
 
-    /** Resolves DTO classes only inside the per-sample check. */
-    private static int readSamples(Path payload, IgniteCoreFeatureSet features, int variant, Map<String, String> errors) throws Exception {
-        Map<String, T2<byte[], String>> data = Marshallers.jdk().unmarshal(Files.readAllBytes(payload), null);
+    /** Checks each class and its fields before reporting failures from either JVM. */
+    private static void readSamples(IgniteEx node, Path dir) throws Exception {
+        IgniteCoreFeatureSet features = Marshallers.jdk().unmarshal(Files.readAllBytes(dir.resolve("initiator")), null);
+        T2<Integer, Map<String, String>> manifest = Marshallers.jdk().unmarshal(Files.readAllBytes(dir.resolve("manifest")), null);
+        Map<String, String> errors = manifest.get2();
 
-        for (Map.Entry<String, T2<byte[], String>> entry : data.entrySet()) {
-            try {
-                // Only the writer has to extend IDTO. The reader can preserve the protocol without that base class.
-                Object arg = Marshallers.jdk().unmarshal(entry.getValue().get1(), null);
+        int cnt = 0;
 
-                String actual = snapshot(arg, false, features, variant);
+        try (Scope ignored = initiatorScope(features)) {
+            for (int variant = 0; variant < DtoSamples.VARIANTS; variant++) {
+                byte[] bytes = Files.readAllBytes(dir.resolve("samples-" + variant));
+                Map<String, T2<byte[], String>> data = Marshallers.jdk().unmarshal(bytes, null);
 
-                if (!entry.getKey().equals(arg.getClass().getName()) || !entry.getValue().get2().equals(actual)) {
-                    errors.putIfAbsent(entry.getKey(), "reader [variant=" + variant + ", expected=" + entry.getValue().get2()
-                        + ", actual=" + actual + ']');
-                }
+                for (Map.Entry<String, T2<byte[], String>> entry : data.entrySet()) {
+                    try {
+                        readSample(entry.getKey(), entry.getValue(), features);
 
-                if (arg instanceof VisorTaskArgument<?> cmd) {
-                    // In 2.19 this method returned IgniteCoreFeatureSet instead of IgniteNodeFeatureSet.
-                    Object initiator = VisorTaskArgument.class.getMethod("initiatorFeatures").invoke(cmd);
-
-                    if (initiator instanceof IgniteNodeFeatureSet nodeFeatures)
-                        initiator = nodeFeatures.componentFeatures(IgniteCoreFeature.COMPONENT_NAME);
-
-                    if (!features.equals(initiator)) {
-                        errors.putIfAbsent(entry.getKey(), "reader: command lost its initiator [expected=" + features
-                            + ", actual=" + initiator + ']');
+                        cnt++;
+                    }
+                    catch (Exception | LinkageError e) {
+                        errors.putIfAbsent(entry.getKey(), "reader [variant=" + variant + "]: " + X.getThrowableList(e));
                     }
                 }
             }
-            catch (Exception | LinkageError e) {
-                errors.putIfAbsent(entry.getKey(), "reader [variant=" + variant + "]: " + X.getThrowableList(e));
-            }
         }
 
-        return data.size();
+        errors.forEach((name, err) -> node.log().error(name + ": " + err));
+
+        assertTrue("Incompatible DTOs: " + errors.size() + ": " + errors.entrySet().stream().limit(3).toList(), errors.isEmpty());
+        assertEquals("Number of samples read", manifest.get1().intValue(), cnt);
+        assertTrue("No samples written", cnt > 0);
     }
 
-    /** Creates the same non-default command payload on both builds. */
-    private static VisorTaskArgument<String> command() {
-        return new VisorTaskArgument<>(new UUID(1, 2), "probe", true);
+    /** Checks the class, payload and command initiator before returning the decoded object for forwarding. */
+    private static Object readSample(String name, T2<byte[], String> data, IgniteCoreFeatureSet features) throws Exception {
+        Object obj = Marshallers.jdk().unmarshal(data.get1(), null);
+
+        if (!name.equals(obj.getClass().getName()))
+            throw new IllegalStateException("Unexpected DTO class: " + obj.getClass().getName());
+
+        String actual = snapshot(obj, features, null);
+
+        if (!data.get2().equals(actual))
+            throw new IllegalStateException("DTO fields differ [expected=" + data.get2() + ", actual=" + actual + ']');
+
+        if (obj instanceof VisorTaskArgument<?> cmd) {
+            // The return type changed from IgniteCoreFeatureSet to IgniteNodeFeatureSet after 2.19.
+            Object initiator = VisorTaskArgument.class.getMethod("initiatorFeatures").invoke(cmd);
+
+            if (initiator instanceof IgniteNodeFeatureSet nodeFeatures)
+                initiator = nodeFeatures.componentFeatures(IgniteCoreFeature.COMPONENT_NAME);
+
+            if (!features.equals(initiator))
+                throw new IllegalStateException("Command lost its initiator [expected=" + features + ", actual=" + initiator + ']');
+        }
+
+        return obj;
+    }
+
+    /** Creates a command with both inherited and declared fields in its nested DTO. */
+    private static VisorTaskArgument<PropertySetCommandArg> command() {
+        PropertySetCommandArg arg = new PropertySetCommandArg();
+
+        arg.name("property");
+        arg.val("value");
+
+        return new VisorTaskArgument<>(new UUID(1, 2), arg, true);
     }
 
     /** Checks that the older receiver rejects a newer initiator after the header and before the payload. */
     private static void checkTargetCommand(Path dir) throws Exception {
-        try (ObjectInputStream in = new ObjectInputStream(Files.newInputStream(dir.resolve("target-command")))) {
-            IgniteCoreFeatureSet targetFeatures = (IgniteCoreFeatureSet)in.readObject();
-            IgniteCoreFeatureSet srcFeatures = IgniteCoreFeatureSet.local();
-            VisorTaskArgument<String> arg = new VisorTaskArgument<>();
+        Path file = dir.resolve("target-command");
 
-            assertTrue(targetFeatures.version().compareTo(srcFeatures.version()) > 0);
+        try (ObjectInputStream in = new ObjectInputStream(Files.newInputStream(file));
+             ObjectInputStream ref = new ObjectInputStream(Files.newInputStream(file))) {
+            IgniteCoreFeatureSet targetFeatures = (IgniteCoreFeatureSet)in.readObject();
+
+            assertTrue(targetFeatures.version().compareTo(IgniteCoreFeatureSet.local().version()) > 0);
+
+            VisorTaskArgument<?> arg = new VisorTaskArgument<>();
+
             Assert.assertThrows(IOException.class, () -> arg.readExternal(in));
             assertNull(arg.getNodes());
             assertNull(arg.getArgument());
             assertFalse(arg.isDebug());
 
             // Compare the logical stream remainder, independent of ObjectInputStream's read-ahead.
-            try (ObjectInputStream ref = new ObjectInputStream(Files.newInputStream(dir.resolve("target-command")))) {
-                ref.readObject();
-                assertEquals((int)GridTestUtils.getFieldValue(VisorTaskArgument.class, "MAGIC"), ref.readInt());
+            ref.readObject();
+            assertEquals((int)GridTestUtils.getFieldValue(VisorTaskArgument.class, "MAGIC"), ref.readInt());
 
-                IgniteCoreFeatureSet snd = new IgniteCoreFeatureSet();
+            IgniteCoreFeatureSet snd = new IgniteCoreFeatureSet();
 
-                snd.readExternal(ref);
-                assertEquals(targetFeatures, snd);
+            snd.readExternal(ref);
+            assertEquals(targetFeatures, snd);
 
-                byte[] body = ref.readAllBytes();
+            byte[] body = ref.readAllBytes();
 
-                assertTrue(body.length > 0);
-                Assert.assertArrayEquals(body, in.readAllBytes());
-            }
+            assertTrue(body.length > 0);
+            Assert.assertArrayEquals(body, in.readAllBytes());
         }
     }
 
@@ -295,24 +315,24 @@ public final class IgniteDataTransferObjectCompatibilityTest extends AbstractVer
         IgniteCoreFeatureSet old = new IgniteCoreFeatureSet(loc.version(), new IgniteFeatureSet());
 
         SchemaExample obj = new SchemaExample();
-        String before = snapshot(obj, true, old, 0);
+        String before = snapshot(obj, old, 0);
 
         assertEquals(0, obj.added);
         Assert.assertNotEquals(0, obj.legacy);
 
-        String after = snapshot(obj, true, loc, 0);
+        String after = snapshot(obj, loc, 0);
 
         Assert.assertNotEquals(0, obj.added);
-        assertEquals(before, snapshot(obj, false, old, 0));
+        assertEquals(before, snapshot(obj, old, null));
 
         obj.legacy = 42;
 
-        assertEquals(after, snapshot(obj, false, loc, 0));
+        assertEquals(after, snapshot(obj, loc, null));
 
         obj.required = 0;
 
-        Assert.assertNotEquals(before, snapshot(obj, false, old, 0));
-        Assert.assertNotEquals(after, snapshot(obj, false, loc, 0));
+        Assert.assertNotEquals(before, snapshot(obj, old, null));
+        Assert.assertNotEquals(after, snapshot(obj, loc, null));
     }
 
     /** Example fields for the schema oracle; not registered as a product DTO. */

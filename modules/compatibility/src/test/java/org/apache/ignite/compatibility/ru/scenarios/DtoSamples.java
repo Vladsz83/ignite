@@ -30,6 +30,7 @@ import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,8 +64,6 @@ import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteFeatur
 import org.apache.ignite.internal.util.typedef.T3;
 import org.apache.ignite.internal.util.typedef.T5;
 import org.apache.ignite.internal.util.typedef.internal.U;
-import org.apache.ignite.internal.visor.VisorTaskArgument;
-import org.apache.ignite.internal.visor.VisorTaskResult;
 import org.apache.ignite.lang.IgniteBiTuple;
 import org.apache.ignite.lang.IgniteUuid;
 import org.apache.ignite.testframework.GridTestUtils;
@@ -77,11 +76,11 @@ final class DtoSamples {
     /** JSON is used only for the reference values, never to decode the wire data. */
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    /** Seven bits distinguish up to 127 wire fields; the last pass sets all flags to false. */
+    /** Seven bits distinguish up to 127 field positions; the last pass clears their boolean flags. */
     static final int VARIANTS = 8;
 
     /** Only these nested metrics belong to the hand-written IDTO protocol. */
-    private static final String METRICS = "cacheGets cachePuts cacheHits cacheMisses cacheTxCommits cacheTxRollbacks cacheEvictions "
+    private static final String[] METRICS = ("cacheGets cachePuts cacheHits cacheMisses cacheTxCommits cacheTxRollbacks cacheEvictions "
         + "cacheRemovals averagePutTime averageGetTime averageRemoveTime averageTxCommitTime averageTxRollbackTime offHeapGets "
         + "offHeapPuts offHeapRemovals offHeapEvictions offHeapHits offHeapMisses offHeapEntriesCount heapEntriesCount "
         + "offHeapPrimaryEntriesCount offHeapBackupEntriesCount offHeapAllocatedSize dhtEvictQueueCurrentSize txThreadMapSize "
@@ -93,10 +92,13 @@ final class DtoSamples {
         + "rebalanceClearingPartitionsLeft entryProcessorPuts entryProcessorAverageInvocationTime entryProcessorInvocations "
         + "entryProcessorMaxInvocationTime entryProcessorMinInvocationTime entryProcessorReadOnlyInvocations entryProcessorHitPercentage "
         + "entryProcessorHits entryProcessorMisses entryProcessorMissPercentage entryProcessorRemovals cacheSize empty size keySize "
-        + "txKeyCollisions indexBuildPartitionsLeftCount";
+        + "txKeyCollisions indexBuildPartitionsLeftCount").split(" ");
 
     /** Types on the current sample path, used to stop recursive DTO declarations. */
     private final Set<Class<?>> path = new HashSet<>();
+
+    /** Reuses the snapshot taken while filling each nested DTO, even if two DTOs compare equal. */
+    private final Map<Object, Map<String, Object>> nested = new IdentityHashMap<>();
 
     /** Features of the original initiator, independent of the serializer's operation context. */
     private final IgniteCoreFeatureSet features;
@@ -110,21 +112,18 @@ final class DtoSamples {
         this.variant = variant;
     }
 
-    /** Populates the writer's sample and captures JSON without invoking the IDTO serializer. */
-    static String snapshot(Object obj, boolean populate, IgniteCoreFeatureSet features, int variant) throws Exception {
-        if (!(obj instanceof CacheMetricsSnapshot)) {
-            boolean fill = populate && !(obj instanceof VisorTaskArgument<?>) && !(obj instanceof VisorTaskResult<?>);
-
-            return JSON.writeValueAsString(new DtoSamples(features, variant).fields(obj, fill, 0));
-        }
+    /** Captures the payload as JSON. A non-null variant populates a new sample before taking the snapshot. */
+    static String snapshot(Object obj, IgniteCoreFeatureSet features, @Nullable Integer variant) throws Exception {
+        if (!(obj instanceof CacheMetricsSnapshot))
+            return JSON.writeValueAsString(new DtoSamples(features, variant == null ? 0 : variant).fields(obj, variant != null, 0));
 
         CacheMetricsMessage msg = GridTestUtils.getFieldValue(obj, "m");
         Map<String, Object> vals = new LinkedHashMap<>();
 
-        for (String name : METRICS.split(" ")) {
+        for (String name : METRICS) {
             Method getter = CacheMetricsMessage.class.getMethod(name);
 
-            if (populate) {
+            if (variant != null) {
                 Class<?> type = getter.getReturnType();
 
                 CacheMetricsMessage.class.getMethod(name, type).invoke(msg, sample(type, vals.size() + variant + 1));
@@ -258,8 +257,11 @@ final class DtoSamples {
         if (val instanceof GridCacheVersion ver)
             return List.of(ver.topologyVersion(), ver.nodeOrderAndDrIdRaw(), ver.order());
 
-        if (val instanceof Externalizable)
-            return fields(val, false, 0);
+        if (val instanceof Externalizable) {
+            Map<String, Object> snapshot = nested.get(val);
+
+            return snapshot == null ? fields(val, false, 0) : snapshot;
+        }
 
         if (val instanceof Map<?, ?> map) {
             Map<String, Object> res = new TreeMap<>();
@@ -310,6 +312,8 @@ final class DtoSamples {
         if (type instanceof WildcardType wildcard && wildcard.getUpperBounds()[0] == Object.class)
             return "item-" + n;
 
+        int size = 1 + (variant & 1);
+
         if (type instanceof ParameterizedType param) {
             Type[] args = param.getActualTypeArguments();
             Class<?> raw = (Class<?>)param.getRawType();
@@ -327,8 +331,6 @@ final class DtoSamples {
 
                 return new IgniteBiTuple<>(items[0], items[1]);
             }
-
-            int size = 1 + (variant & 1);
 
             if (Collection.class.isAssignableFrom(raw)) {
                 Collection<Object> col = Set.class.isAssignableFrom(raw) ? new HashSet<>() : new ArrayList<>();
@@ -406,7 +408,7 @@ final class DtoSamples {
             Object obj = U.newInstance(cls);
 
             if (path.add(cls)) {
-                fields(obj, true, n - variant);
+                nested.put(obj, fields(obj, true, n - variant));
                 path.remove(cls);
             }
 
@@ -414,7 +416,6 @@ final class DtoSamples {
         }
 
         if (cls.isArray()) {
-            int size = 1 + (variant & 1);
             Object arr = Array.newInstance(cls.getComponentType(), size);
 
             for (int i = 0; i < size; i++)
