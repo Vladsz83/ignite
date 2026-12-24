@@ -17,6 +17,7 @@
 
 package org.apache.ignite.compatibility.testsuites;
 
+import org.apache.ignite.compatibility.ru.scenarios.BinaryMetadataCompatibilityTest;
 import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeCacheTest;
 import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeClusterLifecycleTest;
 import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeComputeAndServiceTest;
@@ -29,8 +30,9 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Suite;
 
 /**
- * Tests rolling upgrades and rollbacks under load from the previous Ignite minor version to the current build.
- * Requires Ignite 2.19 or later because 2.18 uses an incompatible discovery protocol.
+ * Tests binary metadata compatibility and rolling upgrades and rollbacks under load.
+ * Mixed clusters require Ignite 2.19 or later. The PDS test can also read metadata from 2.18 because the two
+ * versions never need to connect to each other. Select it with {@code -Dtest=BinaryMetadataCompatibilityTest#testPersistedTypes}.
  * Override the defaults with {@code ru.source.version} and {@code ru.target.version}.
  * The 2.19 to 2.20 pair has no identified new SQL syntax or control command that requires RU finalization.
  * Run from the repository root with unpublished snapshots installed locally:
@@ -45,6 +47,7 @@ import org.junit.runners.Suite;
  */
 @RunWith(Suite.class)
 @Suite.SuiteClasses({
+    BinaryMetadataCompatibilityTest.class,
     RollingUpgradeCacheTest.class,
     RollingUpgradeComputeAndServiceTest.class,
     RollingUpgradeScanAndTextQueryTest.class,

@@ -17,7 +17,6 @@
 
 package org.apache.ignite.compatibility.ru.scenarios;
 
-import java.io.File;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -41,16 +40,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 import org.apache.commons.io.IOUtils;
 import org.apache.ignite.cluster.ClusterState;
 import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.NodeConfiguration;
 import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.Storage;
 import org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeNode.NodeIdentity;
-import org.apache.ignite.compatibility.testframework.junits.Dependency;
-import org.apache.ignite.compatibility.testframework.junits.IgniteCompatibilityAbstractTest;
-import org.apache.ignite.compatibility.testframework.util.MavenUtils;
-import org.apache.ignite.internal.IgniteComponentType;
 import org.apache.ignite.internal.processors.rollingupgrade.feature.IgniteNodeFeatureSet;
 import org.apache.ignite.internal.util.lang.IgniteThrowableConsumer;
 import org.apache.ignite.internal.util.lang.IgniteThrowableFunction;
@@ -58,7 +52,6 @@ import org.apache.ignite.internal.util.typedef.T2;
 import org.apache.ignite.internal.util.typedef.internal.U;
 import org.apache.ignite.lang.IgniteProductVersion;
 import org.apache.ignite.testframework.junits.multijvm.IgniteProcessProxy;
-import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -70,13 +63,12 @@ import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.
 import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.SERVER_COUNT;
 import static org.apache.ignite.compatibility.ru.scenarios.RollingUpgradeConfig.consistentId;
 import static org.apache.ignite.configuration.IgniteConfiguration.AVAILABLE_PROC_CNT;
-import static org.apache.ignite.internal.IgniteVersionUtils.VER_STR;
 import static org.apache.ignite.testframework.GridTestUtils.runMultiThreaded;
 import static org.apache.ignite.testframework.GridTestUtils.waitForCondition;
 
 /** Base class for rolling upgrade and rollback integration tests. */
 @RunWith(Parameterized.class)
-public abstract class AbstractRollingUpgradeTest extends IgniteCompatibilityAbstractTest {
+public abstract class AbstractRollingUpgradeTest extends AbstractVersionCompatibilityTest {
     /** Index of the client that joins before RU starts. */
     protected static final int CLIENT_X = SERVER_COUNT + 1;
 
@@ -113,9 +105,6 @@ public abstract class AbstractRollingUpgradeTest extends IgniteCompatibilityAbst
     /** Records which client operations have succeeded on the topology currently being checked. */
     private volatile BiConsumer<String, Long> onSuccess;
 
-    /** The test configuration. */
-    private RollingUpgradeConfig cfg;
-
     /** Features of version X that must remain active until finalization, even after the last X node leaves. */
     private IgniteNodeFeatureSet srcFeatures;
 
@@ -146,6 +135,9 @@ public abstract class AbstractRollingUpgradeTest extends IgniteCompatibilityAbst
      * @param workloads Workloads for each active client.
      */
     protected void runScenario(RollingUpgradeConfig cfg, @Nullable Workload chk, Workload... workloads) throws Exception {
+        if (!cfg.supportsRollingUpgrade())
+            throw new IllegalArgumentException("RU/RD workloads require Ignite 2.19 or later due to incompatible TCP discovery");
+
         this.cfg = cfg;
         this.workloads = workloads;
         clusterCheck = chk;
@@ -619,80 +611,6 @@ public abstract class AbstractRollingUpgradeTest extends IgniteCompatibilityAbst
     }
 
     /** {@inheritDoc} */
-    @Override protected @NotNull Collection<Dependency> getDependencies(String ver) {
-        Collection<Dependency> deps = super.getDependencies(ver);
-
-        // The Spring deployment helper calls internal methods of the node's core.
-        deps.add(new Dependency("spring", "ignite-spring", false));
-        deps.add(new Dependency("indexing", "ignite-indexing", false));
-        deps.add(new Dependency("calcite", "ignite-calcite", false));
-
-        deps.add(new Dependency("commons", "ignite-commons", false));
-        deps.add(new Dependency("binary/api", "ignite-binary-api", false));
-        deps.add(new Dependency("binary/impl", "ignite-binary-impl", false));
-        deps.add(new Dependency("unsafe", "ignite-grid-unsafe", false));
-
-        deps.add(new Dependency("thin-client/api", "ignite-thin-client-api", false));
-        deps.add(new Dependency("thin-client/impl", "ignite-thin-client-impl", false));
-        deps.add(new Dependency("nio", "ignite-nio", false));
-
-        return deps;
-    }
-
-    /** {@inheritDoc} */
-    @Override protected String getProcessClasspath(String ver) throws Exception {
-        String targetCp = ver.equals(cfg.target()) ? System.getProperty("ru.target.classpath", "") : "";
-
-        if (targetCp.isBlank()) {
-            if (VER_STR.equals(ver) && (!ver.equals(cfg.source()) || System.getProperties().stringPropertyNames().stream()
-                .noneMatch(key -> key.startsWith("ru.source.") && key.endsWith(".jar")))) {
-                String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-
-                // A combined run may exclude Calcite from Surefire to preserve H2 as the default for other tests.
-                if (!IgniteComponentType.QUERY_ENGINE.inClassPath())
-                    cp += File.pathSeparator + dependencyPath(ver, new Dependency("calcite", "ignite-calcite", false));
-
-                return cp;
-            }
-
-            List<String> modules = getDependencies(ver).stream().filter(dep -> dep.classifier() == null && dep.version() == null)
-                .map(Dependency::artifactId).toList();
-
-            // Load the node's runtime libraries (notably Calcite) before the test runner's dependencies.
-            return MavenUtils.runtimeClasspath(ver, modules) + File.pathSeparator + super.getProcessClasspath(ver);
-        }
-
-        List<String> paths = new ArrayList<>();
-
-        for (String path : targetCp.split(Pattern.quote(File.pathSeparator))) {
-            if (!new File(path).exists())
-                throw new IllegalArgumentException("Target classpath entry does not exist: " + path);
-
-            paths.add(path);
-        }
-
-        paths.add(new File(IgniteProcessProxy.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getPath());
-        paths.addAll(inheritedClasspath(getExcluded(ver, getDependencies(ver))));
-
-        return String.join(File.pathSeparator, paths);
-    }
-
-    /** {@inheritDoc} */
-    @Override protected String dependencyPath(String ver, Dependency dep) throws Exception {
-        if (ver.equals(cfg.source()) && dep.classifier() == null && dep.artifactId().startsWith("ignite-")) {
-            String path = System.getProperty("ru.source." + dep.artifactId().substring("ignite-".length()) + ".jar");
-
-            if (path != null && !new File(path).isFile())
-                throw new IllegalArgumentException("Missing source artifact: " + path);
-
-            if (path != null)
-                return path;
-        }
-
-        return super.dependencyPath(ver, dep);
-    }
-
-    /** {@inheritDoc} */
     @Override protected Collection<String> getJvmParams() {
         // Size thread pools for all servers and both clients sharing the same host.
         int procCnt = Math.max(MIN_PROC_CNT_PER_NODE, (AVAILABLE_PROC_CNT - 4) / (SERVER_COUNT + 2));
@@ -703,11 +621,6 @@ public abstract class AbstractRollingUpgradeTest extends IgniteCompatibilityAbst
             "-Dru.port.offset=" + PORT_OFFSET,
             "-D" + IGNITE_ATOMIC_DEFERRED_ACK_TIMEOUT + '=' + ATOMIC_ACK_TIMEOUT_MS
         );
-    }
-
-    /** {@inheritDoc} */
-    @Override protected long getNodeJoinTimeout() {
-        return cfg.timeout();
     }
 
     /** {@inheritDoc} */

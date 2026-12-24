@@ -49,8 +49,8 @@ import static org.apache.ignite.internal.IgniteVersionUtils.VER_STR;
 
 /** Per-run configuration shared by the upgrade and rollback tests. No live nodes or runners are shared. */
 class RollingUpgradeConfig {
-    /** RU/RD tests start at Ignite 2.19 because 2.18 uses an incompatible TCP discovery protocol. */
-    private static final int MIN_SOURCE_MINOR = 19;
+    /** Offline compatibility checks can start at 2.18 even when TCP discovery cannot connect the two versions. */
+    private static final int MIN_SOURCE_MINOR = 18;
 
     /** Additional non-persistent region in a mixed cluster. */
     static final String IN_MEM_REGION = "ru-in-memory";
@@ -146,6 +146,11 @@ class RollingUpgradeConfig {
     /** @return Ignite ver. X, the initial cluster version. */
     String source() {
         return src;
+    }
+
+    /** @return Whether both versions support the same TCP discovery header and rolling upgrade API. */
+    boolean supportsRollingUpgrade() {
+        return IgniteProductVersion.fromString(src).minor() >= 19;
     }
 
     /** @return Server storage layout. */
@@ -323,8 +328,7 @@ class RollingUpgradeConfig {
     /** Lets Ignite create the real validation and rolling upgrade processors. */
     private static class RealValidationPlugin extends TestCompatibilityPluginProvider {
         /** {@inheritDoc} */
-        @Override
-        public @Nullable Object createComponent(PluginContext ctx, Class cls) {
+        @Override public @Nullable Object createComponent(PluginContext ctx, Class cls) {
             return null;
         }
     }
